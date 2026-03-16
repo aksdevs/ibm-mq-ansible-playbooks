@@ -1,0 +1,124 @@
+---
+# IBM MQ Client Monitoring Playbook
+- name: Monitor IBM MQ Client
+  hosts: ibm_mq_clients
+  gather_facts: yes
+
+  tasks:
+    - name: Check MQ client installation
+      command: "ls -la /opt/mqm-client/bin/"
+      register: client_binaries
+      changed_when: false
+
+    - name: Display client binaries
+      debug:
+        msg: "{{ client_binaries.stdout_lines }}"
+
+    - name: Verify client library dependencies
+      shell: |
+        ldd /opt/mqm-client/lib/libmq.so | grep -E 'not found|error'
+      register: lib_check
+      failed_when: lib_check.rc > 1
+      changed_when: false
+
+    - name: Check client configuration
+      stat:
+        path: "/home/{{ mq_install_user }}/.mq/mqclient.ini"
+      register: client_config
+
+    - name: Display client configuration file
+      command: "cat /home/{{ mq_install_user }}/.mq/mqclient.ini"
+      become_user: "{{ mq_install_user }}"
+      register: config_content
+      changed_when: false
+      when: client_config.stat.exists
+
+    - name: Check disk space used by client
+      shell: |
+        du -sh /opt/mqm-client | awk '{print $1}'
+      register: client_disk_usage
+      changed_when: false
+
+    - name: Test client connectivity to server
+      shell: |
+        export PATH=/opt/mqm-client/bin:$PATH
+        timeout 10 runmqsc -c -m MQServer01 << EOF
+        DISPLAY QMGR
+        EXIT
+        EOF
+      become_user: "{{ mq_install_user }}"
+      register: client_connectivity
+      failed_when: false
+      changed_when: false
+
+    - name: Monitor client process resources
+      shell: |
+        ps aux | grep -E 'mqm|mq' | grep -v grep || echo "No MQ processes running"
+      register: mq_processes
+      changed_when: false
+
+    - name: Check network connections to server
+      shell: |
+        netstat -an | grep -E '192\.168\.1\.(10|11|12).*(1414|1415)' || echo "No active connections"
+      register: network_connections
+      failed_when: false
+      changed_when: false
+
+    - name: Generate client health report
+      copy:
+        content: |
+          IBM MQ Client Health Check Report
+          ===================================
+          Generated: {{ ansible_date_time.iso8601 }}
+          Host: {{ inventory_hostname }}
+
+          Client Installation Status:
+          Installation Path: /opt/mqm-client
+          Configuration: /home/{{ mq_install_user }}/.mq/mqclient.ini
+          Configuration Exists: {{ client_config.stat.exists }}
+
+          Client Configuration:
+          {{ config_content.stdout | default('Configuration file not found') }}
+
+          Disk Usage by Client:
+          {{ client_disk_usage.stdout }}
+
+          Server Connectivity Test:
+          {% if 'Command failed' in client_connectivity.stderr %}
+          Status: FAILED
+          Error: {{ client_connectivity.stderr }}
+          {% else %}
+          Status: SUCCESS
+          {% endif %}
+
+          Running Processes:
+          {{ mq_processes.stdout }}
+
+          Active Network Connections:
+          {{ network_connections.stdout }}
+        dest: "/var/log/mq_client_health_{{ ansible_date_time.date }}.txt"
+      become: yes
+
+    - name: Create client monitoring metrics
+      copy:
+        content: |
+          # HELP mq_client_installed IBM MQ Client Installation Status
+          # TYPE mq_client_installed gauge
+          mq_client_installed{host="{{ inventory_hostname }}"} 1
+
+          # HELP mq_client_disk_usage Disk Usage in Bytes
+          # TYPE mq_client_disk_usage gauge
+          mq_client_disk_usage{host="{{ inventory_hostname }}"} {{ (client_disk_usage.stdout.split()[0] | regex_replace('[^0-9]', '')) | int }}
+
+          # HELP mq_client_server_reachable Server Reachability Status
+          # TYPE mq_client_server_reachable gauge
+          mq_client_server_reachable{host="{{ inventory_hostname }}"} {% if 'Command failed' not in client_connectivity.stderr %}1{% else %}0{% endif %}
+        dest: "/var/log/mq_client_prometheus_metrics.txt"
+      become: yes
+
+    - name: Client monitoring completion notification
+      debug:
+        msg: |
+          IBM MQ Client monitoring completed on {{ inventory_hostname }}
+          Health Report: /var/log/mq_client_health_{{ ansible_date_time.date }}.txt
+          Metrics: /var/log/mq_client_prometheus_metrics.txt

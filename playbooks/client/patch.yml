@@ -1,0 +1,78 @@
+---
+# IBM MQ Client Patching Playbook
+- name: Apply patches to IBM MQ Client
+  hosts: ibm_mq_clients
+  become: yes
+  gather_facts: yes
+  serial: 3
+
+  vars:
+    mq_client_patch_level: "9.3.1.5"
+    mq_client_patch_url: "https://your-internal-repo/ibm-mq-client-patch-9.3.1.5.tar.gz"
+    mq_client_install_path: "/opt/mqm-client"
+
+  pre_tasks:
+    - name: Inform about patching
+      debug:
+        msg: |
+          Applying client patch level {{ mq_client_patch_level }} to {{ inventory_hostname }}
+
+  tasks:
+    - name: Backup client installation
+      command: "tar -czf /tmp/mqm_client_backup_{{ ansible_date_time.date }}.tar.gz {{ mq_client_install_path }}"
+
+    - name: Stop any running MQ client applications
+      command: "pkill -9 -f mqm"
+      ignore_errors: yes
+
+    - name: Download client patch package
+      get_url:
+        url: "{{ mq_client_patch_url }}"
+        dest: "/tmp/ibm-mq-client-patch-{{ mq_client_patch_level }}.tar.gz"
+        timeout: 300
+
+    - name: Extract client patch
+      unarchive:
+        src: "/tmp/ibm-mq-client-patch-{{ mq_client_patch_level }}.tar.gz"
+        dest: "/tmp/"
+        remote_src: yes
+
+    - name: Apply client patch
+      shell: |
+        cd /tmp/mq_patch && \
+        ./installFixpack -i "{{ mq_client_install_path }}" >> /var/log/mq_client_patch.log 2>&1
+      async: 1800
+      poll: 30
+
+    - name: Verify patch installation
+      command: "{{ mq_client_install_path }}/bin/dspmqver"
+      register: patched_client_version
+      changed_when: false
+
+    - name: Display patched version
+      debug:
+        msg: "{{ patched_client_version.stdout }}"
+
+    - name: Log patch application
+      copy:
+        content: |
+          Client Patch Application Summary
+          =================================
+          Date: {{ ansible_date_time.iso8601 }}
+          Host: {{ inventory_hostname }}
+          Patch Level: {{ mq_client_patch_level }}
+          Status: APPLIED
+        dest: "/var/log/mq_client_patch_{{ ansible_date_time.date }}.log"
+
+    - name: Clean up patch files
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/ibm-mq-client-patch-{{ mq_client_patch_level }}.tar.gz"
+        - "/tmp/mq_patch"
+
+  post_tasks:
+    - name: Client patch completion notification
+      debug:
+        msg: "Client patching on {{ inventory_hostname }} completed successfully"

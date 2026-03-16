@@ -1,0 +1,102 @@
+---
+# IBM MQ Client Upgrade Playbook
+- name: Upgrade IBM MQ Client
+  hosts: ibm_mq_clients
+  become: yes
+  gather_facts: yes
+  serial: 2
+
+  vars:
+    mq_client_new_version: "9.3.2"
+    mq_client_upgrade_url: "https://your-internal-repo/ibm-mq-client-9.3.2.tar.gz"
+    mq_client_install_path: "/opt/mqm-client"
+
+  pre_tasks:
+    - name: Show upgrade plan
+      debug:
+        msg: |
+          Upgrading IBM MQ Client from {{ mq_version }} to {{ mq_client_new_version }}
+          Host: {{ inventory_hostname }}
+
+  tasks:
+    - name: Backup client configuration
+      command: "cp -r /home/{{ mq_install_user }}/.mq /home/{{ mq_install_user }}/.mq.backup.{{ ansible_date_time.date }}"
+      become_user: "{{ mq_install_user }}"
+      ignore_errors: yes
+
+    - name: Kill any running MQ client applications
+      command: "pkill -f mqm"
+      ignore_errors: yes
+
+    - name: Download MQ Client upgrade package
+      get_url:
+        url: "{{ mq_client_upgrade_url }}"
+        dest: "/tmp/ibm-mq-client-{{ mq_client_new_version }}.tar.gz"
+        timeout: 300
+
+    - name: Extract client upgrade package
+      unarchive:
+        src: "/tmp/ibm-mq-client-{{ mq_client_new_version }}.tar.gz"
+        dest: "/tmp/"
+        remote_src: yes
+
+    - name: Run MQ Client upgrade installer
+      shell: |
+        cd /tmp/mq && \
+        ./mqlicense.sh -accept && \
+        ./mqinstall -i "{{ mq_client_install_path }}" >> /var/log/mq_client_upgrade.log 2>&1
+      async: 1800
+      poll: 30
+      register: upgrade_result
+
+    - name: Verify upgraded client version
+      command: "{{ mq_client_install_path }}/bin/dspmqver"
+      register: upgraded_client_version
+      changed_when: false
+
+    - name: Display upgrade result
+      debug:
+        msg: "{{ upgraded_client_version.stdout }}"
+
+    - name: Restore client configuration if backup exists
+      block:
+        - name: Restore MQ configuration
+          command: "cp -r /home/{{ mq_install_user }}/.mq.backup.{{ ansible_date_time.date }}/mqclient.ini /home/{{ mq_install_user }}/.mq/"
+          become_user: "{{ mq_install_user }}"
+          ignore_errors: yes
+
+    - name: Test upgraded client connectivity
+      shell: |
+        export PATH={{ mq_client_install_path }}/bin:$PATH
+        timeout 5 runmqsc -c -m MQServer01 << EOF
+        EXIT
+        EOF
+      become_user: "{{ mq_install_user }}"
+      register: client_test
+      failed_when: false
+      changed_when: false
+
+    - name: Log client upgrade completion
+      copy:
+        content: |
+          Client Upgrade Completed
+          ========================
+          Date: {{ ansible_date_time.iso8601 }}
+          Host: {{ inventory_hostname }}
+          Previous version: {{ mq_version }}
+          New version: {{ mq_client_new_version }}
+          Status: SUCCESS
+        dest: "/var/log/mq_client_upgrade_{{ ansible_date_time.date }}.log"
+
+    - name: Clean up upgrade files
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/ibm-mq-client-{{ mq_client_new_version }}.tar.gz"
+        - "/tmp/mq"
+
+  post_tasks:
+    - name: Client upgrade completion notification
+      debug:
+        msg: "Client upgrade on {{ inventory_hostname }} completed successfully"

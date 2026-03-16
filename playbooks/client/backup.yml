@@ -1,0 +1,101 @@
+---
+# IBM MQ Client Backup Playbook
+- name: Backup IBM MQ Client Configuration
+  hosts: ibm_mq_clients
+  gather_facts: yes
+
+  vars:
+    client_backup_path: "/backups/mq-client"
+    backup_retention_days: 30
+
+  tasks:
+    - name: Create client backup directory
+      file:
+        path: "{{ client_backup_path }}"
+        owner: "{{ mq_install_user }}"
+        group: "{{ mq_install_group }}"
+        mode: "0755"
+        state: directory
+      become: yes
+
+    - name: Generate backup timestamp
+      set_fact:
+        backup_timestamp: "{{ ansible_date_time.iso8601 | replace(':', '-') }}"
+
+    - name: Backup client configuration files
+      shell: |
+        tar -czf {{ client_backup_path }}/mq_client_config_{{ backup_timestamp }}.tar.gz \
+            /home/{{ mq_install_user }}/.mq/ \
+            /opt/mqm-client/etc/ \
+            /opt/mqm-client/installation.config
+      become_user: "{{ mq_install_user }}"
+
+    - name: Backup client libraries and binaries
+      shell: |
+        tar -czf {{ client_backup_path }}/mq_client_libs_{{ backup_timestamp }}.tar.gz \
+            /opt/mqm-client/lib/ \
+            /opt/mqm-client/bin/
+      become: yes
+
+    - name: Backup application configuration (if exists)
+      shell: |
+        if [ -d /opt/mq-apps ]; then
+          tar -czf {{ client_backup_path }}/mq_apps_{{ backup_timestamp }}.tar.gz /opt/mq-apps
+        fi
+      become: yes
+
+    - name: Create backup manifest
+      copy:
+        content: |
+          Client Backup Manifest
+          ======================
+          Backup Date: {{ ansible_date_time.iso8601 }}
+          Host: {{ inventory_hostname }}
+          Backup Location: {{ client_backup_path }}
+
+          Files Backed Up:
+          - Client Configuration: /home/{{ mq_install_user }}/.mq/
+          - Client Libraries: /opt/mqm-client/lib/
+          - Client Binaries: /opt/mqm-client/bin/
+        dest: "{{ client_backup_path }}/MANIFEST_{{ backup_timestamp }}.txt"
+      become: yes
+
+    - name: Calculate backup checksums
+      shell: |
+        cd {{ client_backup_path }} && \
+        sha256sum mq_client_*.tar.gz > checksums_{{ backup_timestamp }}.sha256
+      become: yes
+
+    - name: Cleanup old backups
+      find:
+        path: "{{ client_backup_path }}"
+        age: "{{ backup_retention_days }}d"
+        patterns: "mq_client_*.tar.gz"
+      register: old_backups
+      become: yes
+
+    - name: Remove old backup files
+      file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ old_backups.files }}"
+      become: yes
+
+    - name: Generate backup report
+      copy:
+        content: |
+          Client Backup Completion Report
+          ================================
+          Timestamp: {{ ansible_date_time.iso8601 }}
+          Host: {{ inventory_hostname }}
+          Status: SUCCESS
+          Backup Location: {{ client_backup_path }}
+          Retention Period: {{ backup_retention_days }} days
+        dest: "/var/log/mq_client_backup_{{ ansible_date_time.date }}.log"
+      become: yes
+
+    - name: Client backup completion notification
+      debug:
+        msg: |
+          IBM MQ Client backup completed on {{ inventory_hostname }}
+          Location: {{ client_backup_path }}/

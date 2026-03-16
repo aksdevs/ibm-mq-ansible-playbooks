@@ -1,0 +1,199 @@
+---
+# IBM MQ Server Monitoring Playbook
+- name: Setup and Run IBM MQ Server Monitoring
+  hosts: ibm_mq_servers
+  become: yes
+  gather_facts: yes
+
+  vars:
+    enable_prometheus_scrape: yes
+    enable_health_checks: yes
+    health_check_interval: 300
+    alert_email: "mq-alerts@company.com"
+
+  tasks:
+    - name: Install monitoring utilities
+      yum:
+        name:
+          - sysstat
+          - net-tools
+          - jq
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: Install monitoring utilities (Debian)
+      apt:
+        name:
+          - sysstat
+          - net-tools
+          - jq
+        state: present
+      when: ansible_os_family == "Debian"
+
+    - name: Check queue manager status
+      command: "{{ mq_install_path }}/bin/dspmq"
+      become_user: "{{ mq_install_user }}"
+      register: qm_status
+      changed_when: false
+
+    - name: Display queue manager status
+      debug:
+        msg: "{{ qm_status.stdout }}"
+
+    - name: Collect queue statistics
+      shell: |
+        echo "DISPLAY QMGR MAXHANDS MAXINSTS MAXACTCONN" | \
+        {{ mq_install_path }}/bin/runmqsc MQServer01 2>/dev/null | \
+        grep -E "MAXHANDS|MAXINSTS|MAXACTCONN"
+      become_user: "{{ mq_install_user }}"
+      register: qm_stats
+      changed_when: false
+
+    - name: Parse queue statistics
+      set_fact:
+        queue_stats: "{{ qm_stats.stdout }}"
+
+    - name: Check active listeners
+      shell: |
+        echo "DISPLAY LISTENER(*) STATUS" | \
+        {{ mq_install_path }}/bin/runmqsc MQServer01 2>/dev/null
+      become_user: "{{ mq_install_user }}"
+      register: listener_status
+      changed_when: false
+
+    - name: Monitor queue depths
+      shell: |
+        echo "DISPLAY Q(*) CURDEPTH" | \
+        {{ mq_install_path }}/bin/runmqsc MQServer01 2>/dev/null | \
+        grep -E "QUEUE|CURDEPTH"
+      become_user: "{{ mq_install_user }}"
+      register: queue_depths
+      changed_when: false
+
+    - name: Check connection count
+      shell: |
+        echo "DISPLAY CONN(*) TYPE" | \
+        {{ mq_install_path }}/bin/runmqsc MQServer01 2>/dev/null | \
+        wc -l
+      become_user: "{{ mq_install_user }}"
+      register: conn_count
+      changed_when: false
+
+    - name: Monitor channel status
+      shell: |
+        echo "DISPLAY CHSTATUS(*)" | \
+        {{ mq_install_path }}/bin/runmqsc MQServer01 2>/dev/null
+      become_user: "{{ mq_install_user }}"
+      register: channel_status
+      changed_when: false
+
+    - name: Check disk usage
+      shell: |
+        df -h {{ mq_data_path }} | tail -1 | awk '{print "Total: " $2 ", Used: " $3 ", Available: " $4 ", Usage: " $5}'
+      register: disk_usage
+      changed_when: false
+
+    - name: Check process memory usage
+      shell: |
+        ps aux | grep -i amqcrwch | grep -v grep | awk '{print "PID: " $2 ", Memory: " $6 "KB"}'
+      register: process_memory
+      changed_when: false
+
+    - name: Check error logs for recent errors
+      shell: |
+        tail -100 {{ mq_data_path }}/qmgrs/MQServer01/errorlog.log | grep -i "error\|warning" | wc -l
+      register: error_count
+      changed_when: false
+
+    - name: Generate health check report
+      copy:
+        content: |
+          IBM MQ Server Health Check Report
+          ===================================
+          Generated: {{ ansible_date_time.iso8601 }}
+          Host: {{ inventory_hostname }}
+
+          Queue Manager Status:
+          {{ qm_status.stdout }}
+
+          Queue Manager Configuration:
+          {{ queue_stats }}
+
+          Listener Status:
+          {{ listener_status.stdout }}
+
+          Active Connections: {{ conn_count.stdout }}
+
+          Queue Depths:
+          {{ queue_depths.stdout }}
+
+          Channel Status:
+          {{ channel_status.stdout }}
+
+          Disk Usage:
+          {{ disk_usage.stdout }}
+
+          Process Memory:
+          {{ process_memory.stdout }}
+
+          Recent Errors/Warnings: {{ error_count.stdout }}
+        dest: "/var/log/mq_health_check_{{ ansible_date_time.date }}.txt"
+
+    - name: Create monitoring metrics file
+      copy:
+        content: |
+          # HELP mq_qmgr_status IBM MQ Queue Manager Status (1=Running, 0=Stopped)
+          # TYPE mq_qmgr_status gauge
+          mq_qmgr_status{host="{{ inventory_hostname }}"} {% if 'Running' in qm_status.stdout %}1{% else %}0{% endif %}
+
+          # HELP mq_active_connections Active MQ Connections
+          # TYPE mq_active_connections gauge
+          mq_active_connections{host="{{ inventory_hostname }}"} {{ conn_count.stdout | int }}
+
+          # HELP mq_disk_usage_bytes Disk Usage in Bytes
+          # TYPE mq_disk_usage_bytes gauge
+          mq_disk_usage_bytes{host="{{ inventory_hostname }}"} {{ (disk_usage.stdout.split()[-1] | regex_replace('[^0-9]', '')) | int }}
+
+          # HELP mq_error_count Recent Errors in Log
+          # TYPE mq_error_count gauge
+          mq_error_count{host="{{ inventory_hostname }}"} {{ error_count.stdout | int }}
+        dest: "/var/log/mq_prometheus_metrics.txt"
+
+    - name: Setup cron job for periodic monitoring
+      cron:
+        name: "IBM MQ Health Check"
+        minute: "*/{{ health_check_interval // 60 }}"
+        job: "/usr/local/bin/mq_health_check.sh >> /var/log/mq_cron_check.log 2>&1"
+        user: "{{ mq_install_user }}"
+        state: present
+
+    - name: Create monitoring alert script
+      copy:
+        content: |
+          #!/bin/bash
+          # IBM MQ Monitoring Alert Script
+
+          # Get queue manager status
+          QM_STATUS=$({{ mq_install_path }}/bin/dspmq | grep 'Running')
+
+          if [ -z "$QM_STATUS" ]; then
+              echo "ALERT: Queue Manager not running on $(hostname)" | \
+              mail -s "MQ Alert: Queue Manager Down" {{ alert_email }}
+          fi
+
+          # Check disk space
+          DISK_USAGE=$(df {{ mq_data_path }} | tail -1 | awk '{print $5}' | sed 's/%//')
+          if [ "$DISK_USAGE" -gt 85 ]; then
+              echo "ALERT: Disk usage at ${DISK_USAGE}% on $(hostname)" | \
+              mail -s "MQ Alert: Disk Space Low" {{ alert_email }}
+          fi
+        dest: "/usr/local/bin/mq_alert.sh"
+        mode: "0755"
+
+    - name: Monitoring setup complete
+      debug:
+        msg: |
+          Monitoring setup completed on {{ inventory_hostname }}
+          Health Check Report: /var/log/mq_health_check_{{ ansible_date_time.date }}.txt
+          Prometheus Metrics: /var/log/mq_prometheus_metrics.txt
+          Alert Email: {{ alert_email }}

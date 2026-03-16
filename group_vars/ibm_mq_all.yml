@@ -1,0 +1,24 @@
+# Global variables for IBM MQ
+---
+mq_install_user: "mqm"
+mq_install_group: "mqm"
+mq_install_path: "/opt/mqm"
+mq_data_path: "/var/mqm"
+mq_backup_path: "/backups/mqm"
+
+# IBM MQ Version settings
+mq_version: "9.3.1"
+mq_os_type: "Linux"
+mq_architecture: "x86_64"
+
+# User settings
+mq_user_home: "/home/{{ mq_install_user }}"
+mq_install_timeout: 3600
+
+# Backup settings
+mq_backup_retention_days: 30
+mq_backup_compression: yes
+
+# Monitoring settings
+mq_enable_monitoring: yes
+mq_monitoring_port: 1414

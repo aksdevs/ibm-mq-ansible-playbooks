@@ -1,0 +1,190 @@
+---
+# IBM MQ Client Installation Playbook
+- name: Install IBM MQ Client
+  hosts: ibm_mq_clients
+  become: yes
+  gather_facts: yes
+
+  vars:
+    mq_client_installer_url: "https://your-internal-repo/ibm-mq-client-9.3.1.tar.gz"
+    mq_client_install_path: "/opt/mqm-client"
+    client_install_log: "/var/log/mq_client_install.log"
+
+  tasks:
+    - name: Display client installation information
+      debug:
+        msg: "Installing IBM MQ Client {{ mq_version }} on {{ inventory_hostname }}"
+
+    - name: Install client prerequisites (RHEL/CentOS)
+      yum:
+        name:
+          - glibc
+          - libxcb
+          - openssl
+          - libstdc++
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: Install client prerequisites (Debian/Ubuntu)
+      apt:
+        name:
+          - libglib2.0-0
+          - libc6
+          - openssl
+          - libstdc++6
+        state: present
+      when: ansible_os_family == "Debian"
+
+    - name: Create MQ client user
+      user:
+        name: "{{ mq_install_user }}"
+        group: "{{ mq_install_group }}"
+        home: "/home/{{ mq_install_user }}"
+        shell: /bin/bash
+        state: present
+
+    - name: Create MQ client installation directory
+      file:
+        path: "{{ mq_client_install_path }}"
+        owner: "{{ mq_install_user }}"
+        group: "{{ mq_install_group }}"
+        mode: "0755"
+        state: directory
+
+    - name: Download IBM MQ Client installer
+      get_url:
+        url: "{{ mq_client_installer_url }}"
+        dest: "/tmp/ibm-mq-client-{{ mq_version }}.tar.gz"
+        timeout: 300
+
+    - name: Extract IBM MQ Client installer
+      unarchive:
+        src: "/tmp/ibm-mq-client-{{ mq_version }}.tar.gz"
+        dest: "/tmp/"
+        remote_src: yes
+
+    - name: Run IBM MQ Client installer
+      shell: |
+        cd /tmp/mq && \
+        ./mqlicense.sh -accept && \
+        ./mqinstall -i "{{ mq_client_install_path }}" >> "{{ client_install_log }}" 2>&1
+      async: 1800
+      poll: 30
+
+    - name: Verify IBM MQ Client installation
+      command: "{{ mq_client_install_path }}/bin/dspmqver"
+      register: client_version_check
+      changed_when: false
+
+    - name: Display client version
+      debug:
+        msg: "{{ client_version_check.stdout }}"
+
+    - name: Create client configuration directory
+      file:
+        path: "/home/{{ mq_install_user }}/.mq"
+        owner: "{{ mq_install_user }}"
+        group: "{{ mq_install_group }}"
+        mode: "0755"
+        state: directory
+
+    - name: Create MQ client configuration file
+      copy:
+        content: |
+          # IBM MQ Client Configuration
+          # Generated on {{ ansible_date_time.iso8601 }}
+
+          # Default Queue Manager Connection
+          # Format: QM_NAME=CHANNEL/HOST(PORT)
+          MQServer={{ mq_qm_name | default('MQServer01') }}/TCP/{{ mq_server_host | default('mq-server-01') }}({{ mq_monitoring_port | default('1414') }})
+
+          # Client Tracing Options
+          # MQTRACE=ON
+          # MQTRACEFMT=FORMATTED
+
+          # Security Options
+          # MQSSLCIPH=ECDH_RSA_AES_128_CBC_SHA256
+        dest: "/home/{{ mq_install_user }}/.mq/mqclient.ini"
+        owner: "{{ mq_install_user }}"
+        group: "{{ mq_install_group }}"
+        mode: "0644"
+
+    - name: Setup environment for MQ client
+      lineinfile:
+        path: "/home/{{ mq_install_user }}/.bashrc"
+        line: "export PATH={{ mq_client_install_path }}/bin:$PATH"
+        state: present
+
+    - name: Test MQ client connectivity
+      shell: |
+        export PATH={{ mq_client_install_path }}/bin:$PATH
+        runmqsc -c -m MQServer01 << EOF
+        DISPLAY QMGR
+        EXIT
+        EOF
+      become_user: "{{ mq_install_user }}"
+      register: client_test
+      failed_when: false
+      changed_when: false
+
+    - name: Display client connectivity test result
+      debug:
+        msg: "{{ client_test.stdout }}"
+
+    - name: Create sample client application
+      copy:
+        content: |
+          #!/usr/bin/env python3
+          """
+          Simple IBM MQ Client Test Application
+          """
+          import pymqi
+          import sys
+
+          def connect_to_mq():
+              try:
+                  qmgr = pymqi.QueueManager(None)
+                  qmgr.connect("MQServer01")
+                  print("Successfully connected to queue manager")
+                  return qmgr
+              except pymqi.MQMIError as e:
+                  print(f"Error connecting to MQ: {e}")
+                  return None
+
+          if __name__ == "__main__":
+              qmgr = connect_to_mq()
+              if qmgr:
+                  print("Connection successful!")
+                  qmgr.disconnect()
+              else:
+                  print("Connection failed!")
+                  sys.exit(1)
+        dest: "/home/{{ mq_install_user }}/mq_test.py"
+        owner: "{{ mq_install_user }}"
+        group: "{{ mq_install_group }}"
+        mode: "0755"
+
+    - name: Clean up installer files
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/ibm-mq-client-{{ mq_version }}.tar.gz"
+        - "/tmp/mq"
+
+    - name: Save client installation state
+      copy:
+        content: |
+          IBM MQ Client Installation Summary
+          ====================================
+          Installation Date: {{ ansible_date_time.iso8601 }}
+          Host: {{ inventory_hostname }}
+          MQ Client Version: {{ mq_version }}
+          Installation Path: {{ mq_client_install_path }}
+          Configuration: /home/{{ mq_install_user }}/.mq/mqclient.ini
+        dest: "{{ mq_client_install_path }}/INSTALL_STATE.txt"
+
+  handlers:
+    - name: Notify client installation complete
+      debug:
+        msg: "IBM MQ Client installation completed on {{ inventory_hostname }}"

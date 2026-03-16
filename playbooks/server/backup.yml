@@ -1,0 +1,158 @@
+---
+# IBM MQ Server Backup Playbook
+- name: Backup IBM MQ Server
+  hosts: ibm_mq_servers
+  gather_facts: yes
+
+  vars:
+    backup_type: "full" # full, incremental, or logs
+    backup_destination: "{{ mq_backup_path }}"
+    backup_retention_days: 30
+    enable_remote_backup: no
+    remote_backup_location: ""
+
+  tasks:
+    - name: Create backup directory
+      file:
+        path: "{{ backup_destination }}"
+        owner: "{{ mq_install_user }}"
+        group: "{{ mq_install_group }}"
+        mode: "0755"
+        state: directory
+      become: yes
+
+    - name: Generate backup timestamp
+      set_fact:
+        backup_timestamp: "{{ ansible_date_time.iso8601 | replace(':', '-') }}"
+
+    - name: Full backup of queue managers
+      block:
+        - name: Backup all queue manager data
+          shell: |
+            for QM in $(echo "DIS QMSTATUS" | {{ mq_install_path }}/bin/runmqsc -c 2>/dev/null | grep -oP 'QMNAME\(\K[^)]+'); do
+              echo "Backing up queue manager: $QM"
+              tar -czf {{ backup_destination }}/qm_${QM}_{{ backup_timestamp }}.tar.gz \
+                  {{ mq_data_path }}/qmgrs/$QM
+            done
+          become_user: "{{ mq_install_user }}"
+          register: qm_backup
+
+        - name: Backup queue manager configuration
+          shell: |
+            tar -czf {{ backup_destination }}/qm_config_{{ backup_timestamp }}.tar.gz \
+                {{ mq_data_path }}/config \
+                {{ mq_data_path }}/installation.config
+          become_user: "{{ mq_install_user }}"
+
+        - name: Backup transaction logs
+          shell: |
+            tar -czf {{ backup_destination }}/qm_logs_{{ backup_timestamp }}.tar.gz \
+                {{ mq_data_path }}/qmgrs/*/active/*
+          become_user: "{{ mq_install_user }}"
+          failed_when: false
+
+      when: backup_type == "full"
+
+    - name: Incremental backup
+      block:
+        - name: Find files modified in last 24 hours
+          find:
+            path: "{{ mq_data_path }}"
+            age: "-1d"
+            recurse: yes
+          register: modified_files
+
+        - name: Create incremental backup
+          shell: |
+            tar -czf {{ backup_destination }}/qm_incremental_{{ backup_timestamp }}.tar.gz \
+                {% for item in modified_files.files %} {{ item.path }} {% endfor %}
+          when: modified_files.files | length > 0
+          become_user: "{{ mq_install_user }}"
+
+      when: backup_type == "incremental"
+
+    - name: Backup transaction logs only
+      shell: |
+        tar -czf {{ backup_destination }}/qm_logs_{{ backup_timestamp }}.tar.gz \
+            {{ mq_data_path }}/qmgrs/*/active/
+      become_user: "{{ mq_install_user }}"
+      when: backup_type == "logs"
+
+    - name: Create backup manifest
+      copy:
+        content: |
+          Backup Manifest
+          ===============
+          Backup Date: {{ ansible_date_time.iso8601 }}
+          Host: {{ inventory_hostname }}
+          Backup Type: {{ backup_type }}
+          Backup Location: {{ backup_destination }}
+          MQ Installation Path: {{ mq_install_path }}
+          MQ Data Path: {{ mq_data_path }}
+
+          Files Generated:
+          {% for item in result.results %}
+          - {{ item.path }}
+          {% endfor %}
+        dest: "{{ backup_destination }}/MANIFEST_{{ backup_timestamp }}.txt"
+      become: yes
+      become_user: "{{ mq_install_user }}"
+
+    - name: Compress backup
+      shell: |
+        cd {{ backup_destination }} && \
+        tar -czf backup_{{ backup_timestamp }}.tar.gz qm_*.tar.gz MANIFEST_*.txt
+      become: yes
+      register: compress_result
+
+    - name: Calculate backup checksums
+      shell: |
+        cd {{ backup_destination }} && \
+        sha256sum backup_{{ backup_timestamp }}.tar.gz > backup_{{ backup_timestamp }}.sha256
+      become: yes
+
+    - name: Remote backup transfer
+      block:
+        - name: Copy backup to remote location
+          synchronize:
+            src: "{{ backup_destination }}/backup_{{ backup_timestamp }}.tar.gz"
+            dest: "{{ remote_backup_location }}/"
+            mode: push
+      when: enable_remote_backup and remote_backup_location != ""
+      become: yes
+
+    - name: Cleanup old backups
+      find:
+        path: "{{ backup_destination }}"
+        age: "{{ backup_retention_days }}d"
+        patterns: "backup_*.tar.gz"
+      register: old_backups
+
+    - name: Remove old backup files
+      file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ old_backups.files }}"
+      become: yes
+
+    - name: Generate backup report
+      copy:
+        content: |
+          Backup Completion Report
+          ========================
+          Timestamp: {{ ansible_date_time.iso8601 }}
+          Host: {{ inventory_hostname }}
+          Backup Type: {{ backup_type }}
+          Status: SUCCESS
+          Backup Size: {{ compress_result.stdout | default('Unknown') }}
+          Retention Period: {{ backup_retention_days }} days
+          Next Cleanup: {{ (ansible_date_time.epoch | int + (backup_retention_days * 86400)) | timestamp_from_epoch }}
+        dest: "/var/log/mq_backup_{{ ansible_date_time.date }}.log"
+      become: yes
+
+    - name: Backup completion notification
+      debug:
+        msg: |
+          IBM MQ backup completed on {{ inventory_hostname }}
+          Backup type: {{ backup_type }}
+          Location: {{ backup_destination }}/backup_{{ backup_timestamp }}.tar.gz

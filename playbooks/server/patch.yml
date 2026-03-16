@@ -1,0 +1,133 @@
+---
+# IBM MQ Server Patching Playbook
+- name: Apply patches to IBM MQ Server
+  hosts: ibm_mq_servers
+  become: yes
+  gather_facts: yes
+  serial: 1
+
+  vars:
+    mq_patch_level: "9.3.1.5"
+    mq_patch_url: "https://your-internal-repo/ibm-mq-patch-9.3.1.5.tar.gz"
+    mq_maintenance_window: yes
+
+  pre_tasks:
+    - name: Validate maintenance window
+      pause:
+        prompt: |
+          Patching {{ inventory_hostname }} with patch level {{ mq_patch_level }}
+          Enter 'yes' to continue or 'no' to abort
+      register: patch_confirmation
+      when: mq_maintenance_window
+
+    - name: Abort if not confirmed
+      meta: end_play
+      when: mq_maintenance_window and patch_confirmation.user_input != 'yes'
+
+  tasks:
+    - name: Pre-patch backup
+      block:
+        - name: Backup configuration
+          command: "tar -czf {{ mq_backup_path }}/mq_config_{{ ansible_date_time.iso8601 }}.tar.gz {{ mq_data_path }}/config"
+
+        - name: Backup queue manager data
+          command: "tar -czf {{ mq_backup_path }}/mq_data_{{ ansible_date_time.iso8601 }}.tar.gz {{ mq_data_path }}"
+
+    - name: Stop queue managers
+      command: endmqm -a
+      become_user: "{{ mq_install_user }}"
+      register: stop_qm
+
+    - name: Verify all queue managers stopped
+      command: "{{ mq_install_path }}/bin/dspmq"
+      become_user: "{{ mq_install_user }}"
+      register: qm_list
+      until: qm_list.stdout | length == 0
+      retries: 10
+      delay: 5
+
+    - name: Download patch package
+      get_url:
+        url: "{{ mq_patch_url }}"
+        dest: "/tmp/ibm-mq-patch-{{ mq_patch_level }}.tar.gz"
+        timeout: 300
+
+    - name: Extract patch
+      unarchive:
+        src: "/tmp/ibm-mq-patch-{{ mq_patch_level }}.tar.gz"
+        dest: "/tmp/"
+        remote_src: yes
+
+    - name: Apply patch
+      shell: |
+        cd /tmp/mq_patch && \
+        ./installFixpack -i "{{ mq_install_path }}" >> /var/log/mq_patch.log 2>&1
+      async: 1800
+      poll: 30
+
+    - name: Verify patch installation
+      command: "{{ mq_install_path }}/bin/dspmqver"
+      register: patched_version
+      changed_when: false
+
+    - name: Check patch level
+      command: "grep -i 'level' /tmp/mq_patch/VERSION.txt"
+      register: patch_level_info
+      changed_when: false
+
+    - name: Start queue managers
+      command: strmqm MQServer01
+      become_user: "{{ mq_install_user }}"
+
+    - name: Verify queue manager status
+      command: "{{ mq_install_path }}/bin/dspmq"
+      become_user: "{{ mq_install_user }}"
+      register: qm_status
+      until: "'Running' in qm_status.stdout"
+      retries: 5
+      delay: 10
+
+    - name: Run post-patch validation
+      block:
+        - name: Test queue operations
+          shell: |
+            echo "DIS Q(*)" | {{ mq_install_path }}/bin/runmqsc MQServer01
+          become_user: "{{ mq_install_user }}"
+          register: queue_test
+
+        - name: Check for errors in logs
+          command: "grep -i error /var/mqm/qmgrs/MQServer01/errorlog.log"
+          register: error_check
+          failed_when: false
+          changed_when: false
+
+    - name: Log patch application
+      copy:
+        content: |
+          Patch Application Summary
+          ==========================
+          Date: {{ ansible_date_time.iso8601 }}
+          Host: {{ inventory_hostname }}
+          Patch Level: {{ mq_patch_level }}
+          Previous Version: {{ mq_version }}
+          Status: APPLIED
+          Queue Manager Status: RUNNING
+        dest: "{{ mq_install_path }}/PATCH_STATE.txt"
+        owner: "{{ mq_install_user }}"
+        group: "{{ mq_install_group }}"
+
+    - name: Clean up patch files
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/ibm-mq-patch-{{ mq_patch_level }}.tar.gz"
+        - "/tmp/mq_patch"
+
+  post_tasks:
+    - name: Patch completion notification
+      debug:
+        msg: |
+          Patching completed on {{ inventory_hostname }}
+          New version: {{ patched_version.stdout }}
+          Patch level: {{ mq_patch_level }}

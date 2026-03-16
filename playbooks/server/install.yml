@@ -1,0 +1,148 @@
+---
+# IBM MQ Server Installation Playbook
+- name: Install IBM MQ Server
+  hosts: ibm_mq_servers
+  become: yes
+  gather_facts: yes
+
+  vars:
+    mq_installer_url: "https://your-internal-repo/ibm-mq-9.3.1.tar.gz"
+    mq_installer_checksum: "sha256:abcdef123456..."
+    installation_log: "/var/log/mq_install.log"
+
+  tasks:
+    - name: Display installation information
+      debug:
+        msg: "Installing IBM MQ {{ mq_version }} on {{ inventory_hostname }}"
+
+    - name: Install prerequisites (RHEL/CentOS)
+      yum:
+        name:
+          - glibc
+          - libxcb
+          - libpam
+          - openssl
+          - libstdc++
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: Install prerequisites (Debian/Ubuntu)
+      apt:
+        name:
+          - libglib2.0-0
+          - libc6
+          - libpam0g
+          - openssl
+          - libstdc++6
+        state: present
+      when: ansible_os_family == "Debian"
+
+    - name: Create MQ install user
+      user:
+        name: "{{ mq_install_user }}"
+        group: "{{ mq_install_group }}"
+        home: "{{ mq_user_home }}"
+        shell: /bin/bash
+        state: present
+
+    - name: Create MQ installation directory
+      file:
+        path: "{{ mq_install_path }}"
+        owner: "{{ mq_install_user }}"
+        group: "{{ mq_install_group }}"
+        mode: "0755"
+        state: directory
+
+    - name: Create MQ data directory
+      file:
+        path: "{{ mq_data_path }}"
+        owner: "{{ mq_install_user }}"
+        group: "{{ mq_install_group }}"
+        mode: "0755"
+        state: directory
+
+    - name: Download IBM MQ installer
+      get_url:
+        url: "{{ mq_installer_url }}"
+        dest: "/tmp/ibm-mq-{{ mq_version }}.tar.gz"
+        checksum: "{{ mq_installer_checksum }}"
+        timeout: 300
+
+    - name: Extract IBM MQ installer
+      unarchive:
+        src: "/tmp/ibm-mq-{{ mq_version }}.tar.gz"
+        dest: "/tmp/"
+        remote_src: yes
+
+    - name: Run IBM MQ installer
+      shell: |
+        cd /tmp/mq && \
+        ./mqinstall -i "{{ mq_install_path }}" \
+                    -u "{{ mq_install_user }}" \
+                    -g "{{ mq_install_group }}" \
+                    -p "{{ mq_data_path }}" >> "{{ installation_log }}" 2>&1
+      async: "{{ mq_install_timeout }}"
+      poll: 30
+      register: install_result
+
+    - name: Verify IBM MQ installation
+      command: "{{ mq_install_path }}/bin/dspmqver"
+      register: mq_version_check
+      changed_when: false
+
+    - name: Display installation result
+      debug:
+        msg: "{{ mq_version_check.stdout }}"
+
+    - name: Clean up installer files
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/ibm-mq-{{ mq_version }}.tar.gz"
+        - "/tmp/mq"
+
+    - name: Create default queue manager
+      command: |
+        crtmqm -u SYSTEM.DEFAULT.LOCAL.QUEUE.MANAGER MQServer01
+      become_user: "{{ mq_install_user }}"
+      register: qm_create
+      failed_when:
+        - qm_create.rc != 0
+        - "'AMQ7367I' not in qm_create.stderr"
+      changed_when: "'AMQ7367I' not in qm_create.stderr"
+
+    - name: Start queue manager
+      command: strmqm MQServer01
+      become_user: "{{ mq_install_user }}"
+      register: qm_start
+      failed_when:
+        - qm_start.rc != 0
+        - "'AMQ7017I' not in qm_start.stdout"
+
+    - name: Enable listener
+      command: |
+        runmqsc MQServer01 << EOF
+        DEFINE LISTENER(TCP.LISTENER) TRPTYPE(TCP) PORT(1414) CONTROL(QMGR)
+        START LISTENER(TCP.LISTENER)
+        EOF
+      become_user: "{{ mq_install_user }}"
+      register: listener_setup
+
+    - name: Save installation state
+      copy:
+        content: |
+          IBM MQ Installation Summary
+          =============================
+          Installation Date: {{ ansible_date_time.iso8601 }}
+          Host: {{ inventory_hostname }}
+          MQ Version: {{ mq_version }}
+          Installation Path: {{ mq_install_path }}
+          Data Path: {{ mq_data_path }}
+          Queue Manager: MQServer01
+        dest: "{{ mq_install_path }}/INSTALL_STATE.txt"
+
+  handlers:
+    - name: Notify completion
+      debug:
+        msg: "IBM MQ Server installation completed on {{ inventory_hostname }}"
